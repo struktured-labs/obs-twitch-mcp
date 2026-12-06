@@ -115,7 +115,7 @@ def _handle_socials(username: str, args: str) -> str | None:
 
 def _handle_commands(username: str, args: str) -> str | None:
     """Handle !commands - list available commands."""
-    enabled = [f"!{cmd.name}" for cmd in set(_commands.values()) if cmd.enabled]
+    enabled = {f"!{cmd.name}" for cmd in _commands.values() if cmd.enabled}
     return f"Available commands: {', '.join(sorted(enabled))}"
 
 
@@ -252,6 +252,66 @@ def _register_builtin_commands():
 
 # Register on module load
 _register_builtin_commands()
+_builtin_names = set(_commands.keys())
+
+
+# =============================================================================
+# Text Commands (persisted, editable at runtime)
+# =============================================================================
+#
+# Simple "reply with this text" commands like !challenge, set per stream via
+# the set_text_command tool. Stored in .text_commands.json (gitignored) so they
+# survive MCP server restarts.
+
+import json
+from pathlib import Path
+
+TEXT_COMMANDS_FILE = Path(__file__).resolve().parents[2] / ".text_commands.json"
+
+
+def _make_text_handler(name: str):
+    def _handler(username: str, args: str) -> str | None:
+        data = _load_text_commands().get(name)
+        if not data:
+            return None
+        return data["response"]
+    return _handler
+
+
+def _load_text_commands() -> dict:
+    try:
+        return json.loads(TEXT_COMMANDS_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logger.warning(f"Could not read {TEXT_COMMANDS_FILE}: {e}")
+        return {}
+
+
+def _save_text_commands(data: dict) -> None:
+    tmp = TEXT_COMMANDS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    tmp.replace(TEXT_COMMANDS_FILE)
+
+
+def _register_text_command(name: str, data: dict) -> None:
+    register_command(ChatCommand(
+        name=name,
+        description=data.get("description") or f"Text command !{name}",
+        handler=_make_text_handler(name),
+        cooldown_seconds=int(data.get("cooldown_seconds", 30)),
+        aliases=list(data.get("aliases", [])),
+    ))
+
+
+def _register_saved_text_commands() -> None:
+    for name, data in _load_text_commands().items():
+        if name in _builtin_names:
+            logger.warning(f"Skipping text command !{name}: clashes with a built-in")
+            continue
+        _register_text_command(name, data)
+
+_register_saved_text_commands()
 
 
 # =============================================================================
@@ -381,3 +441,79 @@ def set_command_cooldown(command_name: str, cooldown_seconds: int) -> dict:
         "command": command_name,
         "cooldown_seconds": cooldown_seconds,
     }
+
+
+@mcp.tool()
+def set_text_command(
+    name: str,
+    response: str,
+    description: str = "",
+    cooldown_seconds: int = 30,
+    aliases: list[str] | None = None,
+) -> dict:
+    """
+    Create or update a simple text chat command (e.g. !challenge) that replies
+    with fixed text. Persists across MCP restarts. Takes effect immediately.
+
+    Args:
+        name: Command name without ! (e.g. "challenge")
+        response: Text posted to chat when someone uses the command (max 500 chars)
+        description: Short description shown by list_commands
+        cooldown_seconds: Per-user cooldown
+        aliases: Optional alternative names (without !)
+
+    Returns:
+        Status dict.
+    """
+    name = name.lower().lstrip("!").strip()
+    aliases = [a.lower().lstrip("!").strip() for a in (aliases or []) if a.strip()]
+    if not name or not name.replace("_", "").replace("-", "").isalnum():
+        return {"status": "error", "message": f"Invalid command name: {name!r}"}
+    for n in [name, *aliases]:
+        if n in _builtin_names:
+            return {"status": "error", "message": f"!{n} is a built-in command"}
+    response = response.strip()
+    if not response:
+        return {"status": "error", "message": "Response is empty"}
+    if len(response) > 500:
+        return {"status": "error", "message": f"Response is {len(response)} chars; Twitch max is 500"}
+
+    data = _load_text_commands()
+    old = data.get(name)
+    if old:
+        for a in old.get("aliases", []):
+            if _commands.get(a) is not None and _commands[a].name == name:
+                del _commands[a]
+    data[name] = {
+        "response": response,
+        "description": description,
+        "cooldown_seconds": cooldown_seconds,
+        "aliases": aliases,
+    }
+    _save_text_commands(data)
+    _register_text_command(name, data[name])
+    return {"status": "success", "command": name, "aliases": aliases,
+            "updated": old is not None, "response": response}
+
+
+@mcp.tool()
+def remove_text_command(name: str) -> dict:
+    """
+    Remove a text chat command created with set_text_command.
+
+    Args:
+        name: Command name without !
+
+    Returns:
+        Status dict.
+    """
+    name = name.lower().lstrip("!").strip()
+    data = _load_text_commands()
+    entry = data.pop(name, None)
+    if entry is None:
+        return {"status": "error", "message": f"No text command !{name}"}
+    _save_text_commands(data)
+    for n in [name, *entry.get("aliases", [])]:
+        if _commands.get(n) is not None and _commands[n].name == name:
+            del _commands[n]
+    return {"status": "success", "removed": name}

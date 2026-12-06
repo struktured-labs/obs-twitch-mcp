@@ -26,3 +26,7 @@ assets/redblackmage-*.png
 # Playwright state
 .panel_scraper_cache/
 playwright_state/
+
+# Per-stream text chat commands (set_text_command)
+.text_commands.json
+.text_commands.json.tmp
