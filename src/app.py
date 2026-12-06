@@ -287,9 +287,20 @@ def start_chat_listener(token: str = "") -> ChatListener:
                 try:
                     logger.info(f"Auto-dispatch: !{command_name} from {msg.username}")
                     response = command.handler(msg.username, args)
-                    if response and _chat_listener and _chat_listener.is_running:
-                        _chat_listener.send_message(response)
-                        logger.info(f"Command response sent: {response[:80]}")
+                    if not response:
+                        return
+                    # Reply through the Helix API (the path the MCP tools use and
+                    # that is known to post). The IRC socket fails silently: Twitch
+                    # answers a refused PRIVMSG with a NOTICE nobody reads, so
+                    # replies vanished. IRC stays as the fallback.
+                    try:
+                        get_twitch_client().send_chat_message(response)
+                        logger.info(f"Command response sent (helix): {response[:80]}")
+                    except Exception as helix_err:
+                        logger.warning(f"Helix reply failed ({helix_err}); trying IRC")
+                        if _chat_listener and _chat_listener.is_running:
+                            _chat_listener.send_message(response)
+                            logger.info(f"Command response sent (irc): {response[:80]}")
                 except Exception as e:
                     logger.warning(f"Command handler error: {e}", exc_info=True)
 
