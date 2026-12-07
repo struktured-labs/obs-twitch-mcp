@@ -5,6 +5,7 @@ Shared application state and client factories.
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
@@ -266,47 +267,63 @@ def start_chat_listener(token: str = "") -> ChatListener:
     # Auto-dispatch chat commands (including !ask for AI chat)
     import threading
 
+    from pathlib import Path as _Path
+    _cmd_log_path = _Path(__file__).resolve().parents[1] / "logs" / "commands.log"
+
+    def _cmd_log(line: str) -> None:
+        """Append to logs/commands.log. Server stderr is only captured at
+        startup, so without this a failed reply leaves no trace at all."""
+        try:
+            _cmd_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(_cmd_log_path, "a") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+        except Exception:
+            pass
+
     def command_handler(msg):
         """Auto-handle !commands from chat. Runs slow commands in a thread."""
-        if not msg.message.startswith("!"):
+        text = msg.message.strip()
+        if not text.startswith("!"):
             return
         try:
             from .tools.commands import _commands, _check_cooldown
-            parts = msg.message[1:].split(maxsplit=1)
-            command_name = parts[0].lower()
+            parts = text[1:].split(maxsplit=1)
+            command_name = parts[0].lower() if parts else ""
             args = parts[1] if len(parts) > 1 else ""
 
             command = _commands.get(command_name)
             if not command or not command.enabled:
+                _cmd_log(f"ignored !{command_name} from {msg.username} (unknown or disabled)")
                 return
 
             if not _check_cooldown(msg.username, command.name, command.cooldown_seconds):
+                _cmd_log(f"cooldown !{command_name} from {msg.username}")
                 return
 
             def _run_command():
                 try:
-                    logger.info(f"Auto-dispatch: !{command_name} from {msg.username}")
+                    _cmd_log(f"dispatch !{command_name} from {msg.username}")
                     response = command.handler(msg.username, args)
                     if not response:
+                        _cmd_log(f"no response for !{command_name}")
                         return
-                    # Reply through the Helix API (the path the MCP tools use and
-                    # that is known to post). The IRC socket fails silently: Twitch
-                    # answers a refused PRIVMSG with a NOTICE nobody reads, so
-                    # replies vanished. IRC stays as the fallback.
+                    # Same path as the twitch_send_message tool, which is known
+                    # to post. Fall back to the listener socket if it fails.
                     try:
                         get_twitch_client().send_chat_message(response)
-                        logger.info(f"Command response sent (helix): {response[:80]}")
-                    except Exception as helix_err:
-                        logger.warning(f"Helix reply failed ({helix_err}); trying IRC")
+                        _cmd_log(f"sent (twitch client) !{command_name}: {response[:80]}")
+                    except Exception as send_err:
+                        _cmd_log(f"twitch client send failed: {send_err!r}; trying listener")
                         if _chat_listener and _chat_listener.is_running:
                             _chat_listener.send_message(response)
-                            logger.info(f"Command response sent (irc): {response[:80]}")
+                            _cmd_log(f"sent (listener) !{command_name}")
                 except Exception as e:
+                    _cmd_log(f"handler error !{command_name}: {e!r}")
                     logger.warning(f"Command handler error: {e}", exc_info=True)
 
-            # Run in a separate thread so we don't block the IRC listener
             threading.Thread(target=_run_command, daemon=True).start()
         except Exception as e:
+            _cmd_log(f"dispatch error: {e!r}")
             logger.warning(f"Command dispatch error: {e}", exc_info=True)
 
     _chat_listener.add_handler(command_handler)
